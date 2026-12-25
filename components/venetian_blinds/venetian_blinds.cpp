@@ -41,6 +41,7 @@ namespace esphome {
 			auto traits = CoverTraits();
 			traits.set_supports_position(true);
 			traits.set_supports_tilt(true);
+			traits.set_supports_stop(true);// jinak HA nezobrazí tlačítko Stop
 			traits.set_is_assumed_state(this->assumed_state);
 			return traits;
 		}
@@ -75,6 +76,15 @@ namespace esphome {
 			}
 
 			if (call.get_stop()) {
+				// zastavení během pohybu (i z HA) přepne do ručního režimu, Stop v klidu režim nemění
+				bool isMoving = this->_current_action != COVER_OPERATION_IDLE
+					|| _rest_pos != 0 || _rest_tilt != 0 || this->_deferred_tilt.has_value();
+				if (isMoving && _isAutoMode) {
+					ESP_LOGD(TAG, "Stop: Set Mode: Manual");
+					_isAutoMode = false;
+					_isAutoProcessing = false;
+				}
+
 				_rest_pos = 0;
 				_rest_tilt = 0;
 				_change_pos = 0;
@@ -121,12 +131,7 @@ namespace esphome {
 				_exact_pos = clamp(_starting_pos - delta_time, 0, this->_close_duration);
 
 				if (_rest_pos <= 0 && _rest_tilt >= 0) {
-					this->stop_trigger->trigger();
-					this->_current_action = COVER_OPERATION_IDLE;
-					this->PublishCoverState();
-					if (this->ProcessHoldedButton(true) == false)
-						this->ProcessDeferredTilts();
-					this->TryEndAutoProcessing();
+					this->OnMovementFinished();
 				}
 				else if (_publishingDelay % 100 == 0) {
 					this->PublishCoverState();
@@ -153,16 +158,25 @@ namespace esphome {
 				_exact_pos = clamp(_starting_pos + delta_time, 0, this->_close_duration);
 
 				if (_rest_pos >= 0 && _rest_tilt <= 0) {
-					this->stop_trigger->trigger();
-					this->_current_action = COVER_OPERATION_IDLE;
-					this->PublishCoverState();
-					if (this->ProcessHoldedButton(true) == false)
-						this->ProcessDeferredTilts();
-					this->TryEndAutoProcessing();
+					this->OnMovementFinished();
 				}
 				else if (_publishingDelay % 100 == 0) {
 					this->PublishCoverState();
 				}
+			}
+		}
+
+		void VenetianBlinds::OnMovementFinished() {
+			this->stop_trigger->trigger();
+			this->_current_action = COVER_OPERATION_IDLE;
+			this->PublishCoverState();
+			if (this->ProcessHoldedButton(true) == false) {
+				// další krok sklonu ještě běží – režim se ukončí až po posledním kroku
+				if (this->ProcessDeferredTilts() == false)
+					this->TryEndAutoProcessing();
+			}
+			else {
+				this->TryEndAutoProcessing();
 			}
 		}
 
@@ -172,7 +186,7 @@ namespace esphome {
 			this->publish_state();
 		}
 
-		void VenetianBlinds::ProcessDeferredTilts() {
+		bool VenetianBlinds::ProcessDeferredTilts() {
 			if (this->_deferred_tilt.has_value()) {
 				ESP_LOGD(TAG, "processing _deferred_tilt= %.1f", this->_deferred_tilt.value() / 1.0);
 				_wait_time = 400;// motor required some time when direction of movement change (cover down, stop, wait, open tilt)
@@ -181,7 +195,9 @@ namespace esphome {
 				call.set_tilt(this->_deferred_tilt.value() / 100.0);
 				this->_deferred_tilt.reset();
 				call.perform();
+				return true;
 			}
+			return false;
 		}
 
 		bool VenetianBlinds::ProcessHoldedButton(bool justProceeded) {
@@ -233,6 +249,7 @@ namespace esphome {
 			float requestedPosPerc = -1;
 			float requestedTiltPerc = -1;
 			bool requestedStop = false;
+			bool restoringAuto = false;
 
 			if (buttonType == "up") {
 				if (pressMode == "single")
@@ -250,6 +267,7 @@ namespace esphome {
 							requestedTiltPerc = _autoTiltPerc;
 							_isAutoMode = true;
 							_isAutoProcessing = true;
+							restoringAuto = true;
 						}
 					}
 					else if (exactPosPerc < (IsMaxButtonOpenRangeRestricted ? 10 : 100)) {
@@ -281,6 +299,7 @@ namespace esphome {
 							requestedTiltPerc = _autoTiltPerc;
 							_isAutoMode = true;
 							_isAutoProcessing = true;
+							restoringAuto = true;
 						}
 					}
 				}
@@ -301,6 +320,15 @@ namespace esphome {
 			}
 
 			this->_deferred_tilt.reset();
+
+			if (!restoringAuto && pressMode != "release"
+				&& (requestedStop || requestedPosPerc >= 0 || requestedTiltPerc >= 0 || pressMode == "hold")) {
+				if (_isAutoMode) {
+					ESP_LOGD(TAG, "ProcessButton: Set Mode: Manual");
+					_isAutoMode = false;
+					_isAutoProcessing = false;
+				}
+			}
 
 			if (requestedStop) {
 				auto call = this->make_call();
@@ -346,6 +374,13 @@ namespace esphome {
 			ESP_LOGD(TAG, "MoveTo positionPerc= %.1f", positionPerc / 1.0);
 			ESP_LOGD(TAG, "MoveTo tiltPerc= %.1f", tiltPerc / 1.0);
 			if (positionPerc >= 0) {
+				int exactPosPerc = _exact_pos / (float)this->_close_duration * 100;
+				// pozice už sedí – jen sklon, včetně cesty přes 100
+				if (tiltPerc >= 0 && exactPosPerc == (int)positionPerc) {
+					this->MoveToTilt(tiltPerc);
+					return;
+				}
+
 				if (tiltPerc >= 0) {
 					ESP_LOGD(TAG, "set _deferred_tilt= %.1f", tiltPerc / 1.0);
 					this->_deferred_tilt = tiltPerc / 1.0;
@@ -356,11 +391,26 @@ namespace esphome {
 				call.perform();
 			}
 			else if (tiltPerc >= 0) {
+				this->MoveToTilt(tiltPerc);
+			}
+		};
+
+		void VenetianBlinds::MoveToTilt(float tiltPerc) {
+			int exactTiltPerc = _exact_tilt / (float)this->_tilt_duration * 100;
+			// otevření lamel (nižší %) jen přes plné zavření, jinak by motor táhl i žaluzii nahoru
+			if (tiltPerc < exactTiltPerc && exactTiltPerc < 100) {
+				ESP_LOGD(TAG, "set _deferred_tilt= %.1f (přes 100)", tiltPerc / 1.0);
+				this->_deferred_tilt = tiltPerc / 1.0;
+				auto call = this->make_call();
+				call.set_tilt(1.0);
+				call.perform();
+			}
+			else {
 				auto call = this->make_call();
 				call.set_tilt(tiltPerc / 100.0);
 				call.perform();
 			}
-		};
+		}
 
 		void VenetianBlinds::RestoreToAutoMode() {
 			ESP_LOGD(TAG, "RestoreToAutoMode");

@@ -47,11 +47,13 @@ namespace esphome {
 			float _autoTiltPerc{ 0 };
 
 			void PublishCoverState();
-			void ProcessDeferredTilts();
+			bool ProcessDeferredTilts();
 			bool ProcessHoldedButton(bool justProceeded);
 			void MoveToPosition(float positionPerc, float tiltPerc);
+			void MoveToTilt(float tiltPerc);
 			void RestoreToAutoMode();
 			void TryEndAutoProcessing();
+			void OnMovementFinished();
 		protected:
 			Trigger<>* open_trigger{ new Trigger<>() };
 			Trigger<>* close_trigger{ new Trigger<>() };
